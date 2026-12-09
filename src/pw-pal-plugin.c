@@ -442,6 +442,11 @@ static void pw_pal_destroy_stream(void *d)
 
     spa_hook_remove(&udata->stream_listener);
     udata->stream = NULL;
+    /*
+     * The stream owns stream_props and frees it after emitting this event.
+     * Drop our alias so pw_pal_userdata_destroy() does not free it again.
+     */
+    udata->stream_props = NULL;
 }
 
 static int32_t pa_pal_out_cb(pal_stream_handle_t *stream_handle,
@@ -1787,8 +1792,15 @@ static int pw_pal_create_stream(struct pw_userdata *udata)
                         SPA_PARAM_BUFFERS_stride,  SPA_POD_Int(udata->frame_size));
     }
 
-    if (udata->stream == NULL)
+    if (udata->stream == NULL) {
+        /*
+         * pw_stream_new() takes ownership of the properties and frees them
+         * itself on failure. On success they stay valid for the life of the
+         * stream and are released in pw_pal_destroy_stream().
+         */
+        udata->stream_props = NULL;
         return -errno;
+    }
 
     pw_stream_add_listener(udata->stream,
             &udata->stream_listener,
@@ -1910,6 +1922,8 @@ static void pw_pal_userdata_destroy(struct pw_userdata *udata)
     }
     if (udata->core && udata->do_disconnect)
         pw_core_disconnect(udata->core);
+
+    /* NULL once the stream owns it; only set if no stream was created */
     pw_properties_free(udata->stream_props);
     pw_properties_free(udata->props);
     free(udata);
