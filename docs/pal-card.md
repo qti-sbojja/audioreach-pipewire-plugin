@@ -213,6 +213,160 @@ that were on it to the best remaining route, each on its own.
 * A jack event that arrives during a switch is handled in order on the main
   loop. Several quick events are coalesced by WirePlumber and the card ends in
   the state of the last one (tested with 20 plug/unplug pairs).
+* PCM playback is written to PAL, and PCM capture is read from PAL, by a thread
+  of its own, not from `process()` (next two sections).
+
+### Playback writer thread
+
+`pal_stream_write()` returns when the DSP has taken the data, so one call lasts
+about one period, and PAL holds the stream's mutex for that long. Called from
+`process()` it blocks PipeWire's data loop, and every node of the graph shares
+that loop. Two sinks that play at once (`pal_sink_ll` and `pal_sink_db` on the
+speaker) then wait for each other's writes. On the Yocto target the sinks ran
+into xruns continuously, one of them was silent for the first or last seconds of
+a run, and a node could take 10 to 50 s to stop. A stack taken during such a
+stall showed the main loop in `pw_impl_node_set_io()` waiting for the data loop,
+and the data loop in `pal_stream_write()` → `gsl_dp_write()` →
+`gsl_signal_timedwait()`.
+
+So a PCM sink (not the compressed offload sink, whose write does not wait for
+the DSP) copies the buffer into a ring in `process()` and a writer thread of the
+node calls `pal_stream_write()`. The PulseAudio plugin's PAL sinks do the same
+for compressed playback: a thread of their own writes what the sink thread
+hands over.
+
+* The ring holds 32768 frames (about 0.7 s at 48 kHz). `process()` never waits.
+  If the ring is full the new buffer is dropped and counted.
+* PAL gets what the PulseAudio plugin gives it: one buffer of the stream type
+  per `pal_stream_write()`, always the same size, never a piece of a graph
+  buffer. The size is a duration of the stream's own format: 5 ms for low
+  latency (`pal_sink_ll`), 20 ms for deep buffer (`pal_sink_db`) and 25 ms for the
+  other types (at 48 kHz, 2 channels, 16 bit that is 960 and 3840 bytes for the
+  first two). It is the same number the plugin passes to
+  `pal_stream_set_buffer_size()` after the open, and the log line `playback
+  writer thread started` shows it. A graph buffer that is larger or smaller
+  than that is cut into such writes; the part that does not fill a write waits
+  in the ring for the next graph buffer. PAL has its own default per type
+  (`PalDefs.h`: 5 ms for low latency and 40 ms for deep buffer); the plugin's
+  values are the PulseAudio plugin's, and whether PAL's DSP buffers follow
+  `pal_stream_set_buffer_size()` for each type was not checked on hardware.
+* The size follows the stream. When the client's rate, channel count or sample
+  format changes (a new client on the same sink), the PAL stream is closed and
+  opened again with the new format, and the buffer size, the writer's
+  PAL write size and the ring's frame size are recomputed from it before the
+  open. The PipeWire buffers of the link are not renegotiated by the plugin.
+* The first buffer of a stream is silence and can be much larger than a graph
+  cycle (8192 frames, the limit of the link buffer, where the cycle is 1024).
+  `process()` takes at most one graph cycle from a buffer
+  (`pw_stream_get_time_n()`). Without that, 171 ms of silence went to PAL in
+  front of the first audio, which is five times the 32.15 ms
+  cold-start goal of the speaker.
+* The thread is created when the PAL stream is started and joined when it is
+  closed. It asks for the realtime priority PipeWire uses for its own threads
+  and runs at normal priority if that is refused. It shows as `pal-writer` in
+  `top -H`.
+* The queue is one or two PAL writes long when all is well, and can be longer
+  for a moment (a burst of graph buffers, a change of the graph's quantum). If
+  the DSP stops taking data, or its clock is slower than the graph's, the queue
+  does not shrink again and the stream would stay late for ever. The thread
+  therefore remembers the shortest the queue was in a window (100 ms, or two
+  graph cycles if that is longer). If even that was more than three PAL writes
+  and more than 40 ms, the oldest audio is dropped so that one PAL write stays,
+  once per window (`N ms of audio stayed queued for N ms ..., dropped the oldest
+  N ms` in the log). A burst never trips this, because the queue is empty again
+  before the window ends, and neither does the few ms of queue that the graph
+  and the DSP clocks, which are not locked to each other, leave in normal play
+  (dropping 5 to 12 ms of audio for it was a loss, not a gain). The earlier rule
+  (drop when more than four buffers are queued) also dropped audio at the start
+  of a stream, when the first buffer was queued in pieces.
+* A short write from PAL (fewer bytes than asked) is continued with the rest.
+  A write that takes no data is tried again for up to a second, then the stream
+  is treated as failed, like a write that returns an error.
+* If `pal_stream_write()` fails the thread ends, `process()` closes the stream
+  and the next buffer opens it again, as before.
+* Stopping does not throw away what is queued. When the stream is closed (end
+  of the client, a new format, a route change that reopens it) the thread plays
+  the rest of the queue as PAL writes and fills the last write up with silence,
+  as the PulseAudio plugin's sink does for its last buffer. This is limited to
+  500 ms, so that a DSP that takes no data cannot hold the stream open
+  (`stopped after 500 ms, N ms of the queue was not played` in the log). It
+  does not wait for PAL or the DSP to play out what they already have:
+  `pal_stream_drain()` is a no-op for PCM streams in `SessionAlsaPcm` and only
+  an end-of-stream marker with `SessionAgm`, so the plugin does not call it.
+* Audio that arrives while PAL is still being started (the start runs in a
+  thread, and `process()` drops buffers until it is ready) is not queued.
+  Queueing it would make the stream permanently late by the start time, which is
+  the opposite of the continuous-latency goal (10.44 ms). The plugin counts it
+  and logs it once the stream is ready: `playback: N ms of audio arrived while
+  PAL was starting and was not played`. On the target the start can take a
+  while, and that line says how much a client lost at its start.
+* Closing a stream waits up to 300 ms for the write in flight. If the DSP does
+  not return from it (PAL cannot stop a stream in the middle of a write), the
+  stop and the close of that stream are handed to a short-lived thread, so the
+  main loop goes on. PipeWire's own shutdown, and the removal of a node, wait
+  for such a thread (up to 20 s) before `pal_deinit()`.
+* On stop the log has a line `playback writer stopped: N bytes written (N of
+  them at the stop, N bytes of silence to round up the last write), N
+  buffer(s) dropped (ring full), N lag trim(s), N slow write(s), longest write
+  N ms`. A write that takes more than four times the audio in it (and over
+  100 ms) is reported as `pal_stream_write of N bytes ... took N ms`.
+* The start of a stream is timed in the log, for the cold-start KPI (see
+  `target-tests/pw-pal-kpi.sh`): `<node>: pal_stream_open: ...` when the plugin
+  opens PAL, `starter thread: pal_stream_start returned after N ms`, and
+  `playback writer: first PAL write of N bytes done N ms after the thread
+  started` once the first buffer has been taken by PAL. The time from the first
+  to the third line is the plugin's cold start.
+
+What the thread does not do: it cannot make a DSP that takes no data play. If a
+write never returns the stream is silent until it does, and its close waits in
+the background thread. The cause of the slow writes on the target (about 150 ms
+for a 2048-frame buffer with two sinks on one speaker device) is in PAL, AGM or
+the DSP graph and was not found.
+
+### Capture reader thread
+
+`pal_stream_read()` is the same kind of call as the write: it returns when the
+DSP has filled the buffer, and PAL holds the stream's mutex for that long. A
+PCM source (`pal_source_db`, `pal_source_raw` and the other PCM
+sources, not the Voice UI node) therefore has a reader thread, `pal-reader` in
+`top -H`, and `process()` only takes what the thread has queued. The playback
+writer and the capture reader are one design with one set of code: the same
+structure (`struct pw_pal_io`), the same lock-free ring between the thread and
+`process()`, the same realtime request, the same bounded wait on stop, the same
+background close and the same statistics line. Only the direction of the ring
+and the PAL call differ.
+
+* The ring holds 32768 frames and is filled in chunks of the PAL buffer size
+  (`pal_stream_read()` is asked for one PAL buffer each time). `process()`
+  never waits; what the DSP has not delivered yet is filled with silence in the
+  buffer it gives to PipeWire.
+* The number of bytes `pal_stream_read()` returns is the number that is queued.
+  Earlier the plugin ignored the return value and queued a whole buffer every
+  time, so a short read put stale bytes of the previous read into the stream.
+* A read that fails is logged (once per second, with a count) and tried again
+  after 5 ms, as before. The thread does not end, because a failing capture
+  graph that comes back should not need a restart of the node.
+* If `process()` did not run for a while, the ring holds more than a few
+  periods. `process()` drops the old part and keeps the newest two chunks when
+  more than four are queued, so a source does not stay late for ever after a
+  stall ("dropped N ms" in the log).
+* Closing the stream waits up to 300 ms for the read in flight. If the DSP
+  does not return from it, the stop and the close are done by the same
+  short-lived thread as for a stuck write, so the main loop goes on. Before
+  this change a recorder stopped inside a stalled read blocked the main loop
+  until the read returned.
+* On stop the log has a line `capture reader stopped: N bytes read, N read(s)
+  dropped (ring full), N trimmed after a stall, N read error(s), N slow
+  read(s), longest read N ms`. The start is timed like the playback's:
+  `capture reader: first PAL read of N bytes done N ms after the thread
+  started`. The PAL start of a source runs in the main loop before the thread
+  is created and is logged as `capture: pal_stream_start returned after N ms`.
+
+What it does not do: like the writer, it cannot make a DSP that delivers no data
+deliver. Capture of a stuck graph is silence until the read returns. On hardware
+the reader was tried with the built-in microphone source; the behaviour of the
+other capture graphs of the target (including the headset source, whose
+`pal_stream_read()` fails on the target) has not been checked.
 
 ## Volume and mute
 
@@ -381,6 +535,21 @@ key has not been checked on hardware.
 * PipeWire 1.4.2 (Debian trixie) does not compile `pw-pal-plugin.c`: it uses
   `spa_audio_info_mp3.channel_mode`, which that version does not have. This is
   not caused by the card code, which compiles against 1.4.2 and 1.6.12.
+* Concurrent playback on two PCM sinks has not been heard on the Yocto target
+  with the writer thread yet; see "Playback writer thread" for what it can and
+  cannot fix.
+* PCM sinks and sources publish no `size` and `stride` in their `ParamBuffers`
+  (inherited from `master`: the list has `SPA_PARAM_BUFFERS_blocks, 0`, and the
+  bare `0` ends the pod after `buffers`, so what follows it is never built).
+  The size of the link's buffers is therefore the client's, and the plugin
+  does not renegotiate it when the stream format changes; the PAL write size
+  follows the format regardless (see "Playback writer thread"). The offload
+  node writes `SPA_POD_Int(1)` and is not affected.
+* With the default `default.clock.allowed-rates` the graph runs at 48 kHz and
+  the client is resampled. For PAL to be opened with the client's rate (and for
+  the 5 ms and 20 ms writes to be what the graph delivers) the graph has to
+  follow the client, which `pw-pal-rates.conf` does for 8 to 192 kHz. 352.8,
+  384, 705.6 and 768 kHz are not in that list.
 * The sound card name is read from `/proc/asound/cards` once, when the card
   module loads. PAL has to have found the card by then (it waits for it in
   `pal_init`), so the file exists on a real board.
