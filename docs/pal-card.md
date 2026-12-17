@@ -307,7 +307,9 @@ hands over.
   stop, and a short-lived closer thread waits for it (it plays out what is
   queued, at most 500 ms, and a write in flight returns when the DSP lets go
   of it: PAL cannot stop a stream in the middle of a write), stops the PAL
-  stream and closes it. The node can open a new PAL stream at once. PipeWire's
+  stream and closes it. The node can open a new PAL stream at once, but the
+  start of it waits for this close when both run on the same device (see
+  "Start, stop and device switch while audio runs"). PipeWire's
   own shutdown, and the removal of a node, wait for such a thread (up to 20 s)
   before `pal_deinit()`. The closer logs how long each step took (`PAL stream
   P closed in the background: I/O thread ended after N ms, pal_stream_stop
@@ -422,6 +424,51 @@ stream or lose audio that does not have to be lost.
   stop waits for it there and not on the main loop), or only the time
   `pal_stream_stop()` and `pal_stream_close()` take. A helper finds its stream
   gone when its call returns and does nothing more.
+* **A start waits for a close on the same device.** The streams of one PAL
+  device share its DSP backend (the speaker's `MI2S-LPAIF_SDR-RX-PRIMARY`
+  for both `pal_sink_ll` and `pal_sink_db`). On the target the
+  `pal_stream_start()` of a new stream returned -19 (`ENODEV`) when the stop or
+  the close of the previous stream of that device ran at the same time: a
+  client whose format differs from the default one makes the plugin close the
+  stream it has just started and open another at once, and the close of the
+  first (its stop waits for its own 60 ms start) tore the backend down under
+  the second start. The closer thread therefore lists the devices of the
+  stream it closes, and the playback starter thread (and the synchronous
+  capture start) waits before `pal_stream_start()` until no closer is left for
+  one of its devices (`pal_stream_start waited N ms for the PAL stream that was
+  closing on the same device`), at most 500 ms; after that it starts as before
+  (`a PAL stream is still closing on the same device after 500 ms, starting
+  anyway`). A stream that is closed while its starter waits is not started.
+  The wait covers the closes that began before the start; one that begins
+  while another stream's start is running on the same device is not covered.
+  A capture stream is started on the main loop, so it waits there for the
+  closer (about the time the start takes).
+* **An open waits for a close of the same stream type.** PAL gives every
+  stream the lowest free instance number of its stream type and direction when
+  it is *opened* (`ResourceManager::getStreamInstanceID()`, the graph key
+  `0xAB000000`) and takes it back when the stream is closed (`~StreamPCM`). A
+  format change closes the node's PAL stream in the background and opens the
+  next one at once, so for a moment the old stream still holds instance 1 and
+  the new one is opened with instance 2. The ACDB of the target has no graph
+  for it: `graph_open` logs `pcm_plug_open: failed to open plugin` and
+  `pal_stream_start()` returns -19. The start wait above comes too late for
+  this, the instance is fixed at the open. The closer list therefore also
+  holds the PAL stream type and direction of the stream. Before
+  `pal_stream_open()`, `pw_pal_stream_start()` asks `pw_pal_start_deferred()`:
+  when a closer of that type and direction is left, the open is deferred
+  (`pal_stream_open is deferred until the PAL stream of the same type that is
+  closing is gone`), the node goes on a list, and `pw_pal_stream_start()`
+  returns. The closer thread that ends the last close of that type and
+  direction signals the node's event, and the main loop runs the start
+  (`pal_stream_open goes ahead: ... N ms after the open was deferred`). There
+  is no time limit and nothing blocks: the main loop and the data thread keep
+  running while PAL closes, however long that takes. A node that left
+  STREAMING meanwhile is not started (its next Start asks again), a stream
+  another start has opened meanwhile is left alone, and a node that is torn
+  down leaves the list first. Two streams that are really open at the same
+  time (two clients on nodes of one PAL type, for example `pal_source_db`
+  and a second capture client) still get instances 1 and 2: that needs the
+  instance 2 graph in the ACDB and the plugin cannot change it.
 * **What is lost.** Audio that arrives while `pal_stream_start()` runs is not
   played (logged as `N ms of audio arrived while PAL was starting and was not
   played`). After a long switch the writer's lag rule drops the oldest of what
@@ -730,6 +777,7 @@ Lines to look for (the system-wide service names differ on Yocto):
 | `pal_stream_write failed: E while PAL is busy with <PAL call>, trying again` | a failed write while a control call runs; the data is kept |
 | `PAL stream P closed in the background: I/O thread ended after N ms, pal_stream_stop took N ms, pal_stream_close took N ms` | **the end of every PAL stream**: how long the writer or reader needed to end, and the two PAL calls took (a long first number is a write or read stuck in the DSP, or a start or a switch that was running) |
 | `a PAL stream is still closing or being paused after N ms` | the destroy of a node waited for a close, start, device switch or pause/flush thread that did not end in time (it waits 20 s at most) |
+| `pal_stream_open is deferred until the PAL stream of the same type that is closing is gone`, then `pal_stream_open goes ahead: ... N ms after the open was deferred` | a format change opened a new PAL stream right after closing the old one of the same type and direction; the open waited for the close so that PAL hands out instance 1 and not instance 2 (no graph for it on the target, -19 at the start). Without these lines `getSelectorValues: Instance: 2` in the PAL log marks a stream that was opened while another of its type was still open |
 | `keeping route 'R' on device ID D` (WirePlumber) | keep-route hook acted |
 | `sound card 'S': using the pal.targets entry 'K' with N supported PAL device(s)` | target entry chosen |
 | `route 'R' skipped: PAL device D is not supported on sound card 'S' (pal.targets entry 'K')` | route not published |
