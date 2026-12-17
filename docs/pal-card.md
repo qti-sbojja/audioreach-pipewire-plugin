@@ -293,7 +293,9 @@ hands over.
   (`stopped after 500 ms, N ms of the queue was not played` in the log). It
   does not wait for PAL or the DSP to play out what they already have:
   `pal_stream_drain()` is a no-op for PCM streams in `SessionAlsaPcm` and only
-  an end-of-stream marker with `SessionAgm`, so the plugin does not call it.
+  an end-of-stream marker with `SessionAgm`, so the plugin does not call it for PCM
+  streams (a `Drain` command is played out by this thread; see "Pause, resume,
+  flush and drain").
 * Audio that arrives while PAL is still being started (the start runs in a
   thread, and `process()` drops buffers until it is ready) is not queued.
   Queueing it would make the stream permanently late by the start time, which is
@@ -430,37 +432,70 @@ stream or lose audio that does not have to be lost.
   fit. A switch that is short enough for the queue to drain, under three
   writes or 40 ms of standing queue, loses nothing.
 
-### Pause, resume and flush
+### Pause, resume, flush and drain
 
 What reaches the plugin is the state of its `pw_stream`: `PAUSED` when no
 client is linked to the node (a client that corks its stream does the same:
 `pa_stream_cork()` in pipewire-pulse becomes `pw_stream_set_active(false)`),
-and `STREAMING` when one is. PipeWire sends no flush or drain command to a
-node it does not own: `pw_stream_flush()` goes to the node of the stream that
-is flushed (in pipewire-pulse that is the client's stream, which holds the
-client's buffer), so the plugin gets no flush event, and nothing that was
-already handed to the graph is taken back. What is left after a flush is the
-audio of one graph cycle, the plugin's ring (normally one or two writes) and
-what PAL holds.
+and `STREAMING` when one is. A flush or a drain reaches a node the plugin owns
+only as a node command (`pw-cli send-command <node-id> Flush '{}'`, or
+`Drain`): `pw_stream_flush()` of a client goes to the node of the client's own
+stream, which holds the client's buffer, and never to the sink.
 
-* `PAUSED` closes the PAL stream and `STREAMING` opens and starts a new one;
-  the plugin does not call `pal_stream_pause()`, `pal_stream_resume()`,
-  `pal_stream_flush()` or `pal_stream_drain()`. A pause plays out what the
-  writer has queued (normally under 40 ms, at most 500 ms), and the stop and
-  the close run in the closer thread, so the main loop is not held up by them
-  (a 600 ms `pal_stream_stop()` was a 645 ms stall of the main loop before).
-* The next `STREAMING` does not wait for the old stream to be closed; it opens
-  a second PAL stream while the first is still stopping.
-* A resume is a cold start of the PAL stream. The audio that arrives while
-  `pal_stream_start()` runs is not played (`N ms of audio arrived while PAL was
-  starting and was not played`), so after every uncork the client loses the
-  time of the PAL start.
-  The time of the PAL start is in `pal_stream_start returned after N ms`.
-* A compressed offload stream is closed the same way. Its PAL buffer is not
-  played out and no drain is requested, so a pause or the end of a track cuts
-  what PAL still holds. This was not tried,
-  and it is the case where `pal_stream_pause()`, `pal_stream_resume()` and
-  `pal_stream_drain()` (as in the PulseAudio plugin) would matter.
+The PulseAudio plugin does this for its compressed sink only (the flush
+callback is `pal_stream_pause()` and `pal_stream_flush()`, the drain callback
+is `pal_stream_drain(PAL_DRAIN_PARTIAL)`); its PCM sinks never pause. Here the
+PCM sinks pause as well, because that keeps the DSP stream open and avoids the
+PAL start time at every uncork. If anything of it fails the plugin does what
+it did before: it closes the PAL stream, and the next buffer is a cold start.
+
+* `PAUSED` plays out what the writer has queued (normally under 40 ms), parks
+  the writer thread, and then calls `pal_stream_pause()`. The writer is parked
+  first on purpose: PAL keeps the stream mutex for the whole of a write, and a
+  write into a paused PCM stream blocks, so the later `pal_stream_resume()`
+  would wait behind it for ever. `process()` goes on queueing into the ring
+  meanwhile. A compressed offload node writes from `process()`: it stops
+  accepting buffers and waits for the writes already in flight before the
+  pause.
+* `STREAMING` after a pause calls `pal_stream_resume()` and lets the writer go
+  (`PAL stream resumed after N ms`). The PAL start time is not paid again. The
+  `PAL stream paused after N ms` line has the time of the pause.
+* A pause, a resume or a flush runs in a thread of its own per stream, so the
+  main loop is never held up by it (a 300 ms `pal_stream_pause()` and a 300 ms
+  `pal_stream_resume()` left the answer time of `pw-cli info` at 29 ms at most).
+  The thread does the steps in this order: pause, flush, resume, drain. Several
+  commands that come in while it runs are folded into one run.
+* `Flush` throws away what the writer has queued (`flush: dropped N ms of queued
+  audio`). For a deep buffer, PCM offload and compressed stream the plugin then
+  calls `pal_stream_pause()`, `pal_stream_flush()` and `pal_stream_resume()`, so
+  that what PAL holds is dropped as well (PAL flushes only a paused stream). A
+  low latency stream ignores `pal_stream_flush()`, so there only the plugin's
+  queue is dropped and the PAL stream is not paused. A failed
+  `pal_stream_flush()` is only a warning. A `Flush` of a corked stream drops
+  the queue and flushes PAL, and the stream stays paused.
+* `Drain` plays out the queue (`drain: done after N ms`). A PCM stream is
+  drained by the writer up to the write position at the time of the command, so
+  audio that keeps arriving does not make it run on. A
+  compressed offload stream calls `pal_stream_drain(PAL_DRAIN_PARTIAL)`, as the
+  PulseAudio plugin does. A drain of a corked stream has nothing to play out
+  and is skipped.
+* WirePlumber suspends a node that has been idle for about 5 s (the format is
+  cleared). That closes a paused PAL stream; the writer is let go first, so
+  nothing is written into the paused stream, and the next start is a cold
+  start. Until then the PAL stream stays open, which costs power. The node
+  property `pal.pause = false` turns the pause off for a node: `PAUSED` then
+  closes the PAL stream as before. SVA and capture nodes never pause.
+* A route change while the stream is paused waits for the resume and is applied
+  after it.
+* If `pal_stream_pause()`, `pal_stream_resume()` or the pause for a flush fails,
+  the stream is closed (in the closer thread) and the node does not pause in
+  PAL again; the next `STREAMING` is a cold start. A writer that does not come
+  to rest within 1 s also closes the stream, but does not switch the pause off.
+* Audio that arrives while the PAL pause, flush or resume is slow fills the ring
+  and is trimmed by the lag rule, which is the latency bound. With PAL calls of
+  a few ms nothing is lost.
+* The compressed offload paths (`wr_users`, `pal_stream_drain`) were only
+  reviewed, and nothing of this has been heard on hardware.
 
 ## Volume and mute
 
@@ -647,6 +682,16 @@ key has not been checked on hardware.
 * The sound card name is read from `/proc/asound/cards` once, when the card
   module loads. PAL has to have found the card by then (it waits for it in
   `pal_init`), so the file exists on a real board.
+* A corked PCM stream stays open in PAL until WirePlumber suspends the node
+  (about 5 s); that is the price of an uncork without the PAL start time. A
+  client that wants the cold start (the KPI script `pw-pal-kpi.sh`) has to wait
+  longer than that between runs, or set `pal.pause = false` on the node.
+* A PAL `pause`, `flush` or `resume` that takes hundreds of ms makes the audio
+  that arrives meanwhile queue up, and the part that does not fit in the ring or
+  exceeds the lag bound is dropped. With calls of a few ms nothing is
+  lost.
+* `Flush` and `Drain` reach a plugin sink only as node commands
+  (`pw-cli send-command`); a client's `pw_stream_flush()` does not.
 * A `pal.targets` file is read when PipeWire starts. Changing it needs a
   restart of PipeWire.
 
@@ -684,6 +729,7 @@ Lines to look for (the system-wide service names differ on Yocto):
 | `pal_stream_write of N bytes (N ms of audio) took N ms, N ms of it waiting for <PAL call>` | the I/O thread was held up by a PAL start, stop or switch, not by the DSP |
 | `pal_stream_write failed: E while PAL is busy with <PAL call>, trying again` | a failed write while a control call runs; the data is kept |
 | `PAL stream P closed in the background: I/O thread ended after N ms, pal_stream_stop took N ms, pal_stream_close took N ms` | **the end of every PAL stream**: how long the writer or reader needed to end, and the two PAL calls took (a long first number is a write or read stuck in the DSP, or a start or a switch that was running) |
+| `a PAL stream is still closing or being paused after N ms` | the destroy of a node waited for a close, start, device switch or pause/flush thread that did not end in time (it waits 20 s at most) |
 | `keeping route 'R' on device ID D` (WirePlumber) | keep-route hook acted |
 | `sound card 'S': using the pal.targets entry 'K' with N supported PAL device(s)` | target entry chosen |
 | `route 'R' skipped: PAL device D is not supported on sound card 'S' (pal.targets entry 'K')` | route not published |
