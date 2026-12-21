@@ -26,31 +26,18 @@
 #define PW_DEFAULT_SAMPLE_CHANNELS 2
 #define PW_DEFAULT_SAMPLE_POSITION "[ FL FR ]"
 #define PW_DEFAULT_BUFFER_DURATION_MS 25
-#define DOA_POLL_INTERVAL_MS 100
-#define WORD_LENGTH 7
 #define PW_LOW_LATENCY_BUFFER_DURATION_MS 5
 #define PW_DEEP_BUFFER_BUFFER_DURATION_MS 20
 #define MAX_NAME_LENGTH 20
 #define MAX_DEVICES PW_PAL_CARD_MAX_PAL_DEVICES
 #define PW_DEFAULT_CAPTURE_QUANTUM_FRAMES 1024
-#define SVA_DEBUG_DUMP_LOCATION "/tmp"
 #define PW_PAL_IO_RING_FRAMES 32768     /* frames of a sink's writer ring */
 #define PW_PAL_IO_CAPTURE_READS 8       /* reads of a source's ring */
 #define PW_PAL_MAX_PCM_CHANNELS 8
-#define SVA_LAB_READ_CHUNK 4096
 #define SVA_SOURCE_BUF_SIZE 512
 #define SVA_SOURCE_BUF_COUNT 8
 #define SVA_BIT_WIDTH 16
-#define SVA_SAMPLE_RATE 16000
-#define SVA_LAB_DURATION 2000
 #define SVA_FRAME_SIZE_BYTES 2
-#define SVA_PHRASE_ID 1
-#define SVA_NUM_SOUND_MODELS 3
-#define SVA_PDK_CONFIDENCE_LEVEL 40
-#define SVA_PDK_CONFIDENCE_LEVEL_DEFAULT 60
-#define SVA_HIST_BUFFER_DURATION_MSEC 1750
-#define SVA_PREROLL_DURATION_MSEC 250
-#define ST_CONFIG_VERSION_V2 0x2
 
 
 enum sva_state{
@@ -212,5 +199,9 @@ struct pw_userdata {
     struct spa_source       *doa_timer;
     uint32_t                 doa_poll_interval_ms;
 };
+
+/* close the PAL stream of a node; for a Voice UI node this stops and closes the sound
+ * trigger stream */
+int pw_pal_close_stream(struct pw_userdata *udata);
 
 #endif /* PW_PAL_PLUGIN_H */
