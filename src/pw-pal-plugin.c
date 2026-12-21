@@ -45,6 +45,161 @@
 #include "SoundTriggerUtils.h"
 #include "pw-pal-card.h"
 
+/** \page page_module_pal AudioReach PAL
+ *
+ * The pal module plays and records audio through the Platform Abstraction
+ * Layer (PAL) of AudioReach, the audio stack of Qualcomm SoCs that runs the
+ * audio graphs on a DSP.  It is loaded more than once: one instance creates
+ * the card, which owns the endpoints (routes) of the board, and every other
+ * instance creates one node that is bound to the card.  The PAL stream type
+ * belongs to the node and is fixed when the stream is opened.  The PAL
+ * device belongs to the route, so selecting another route moves the running
+ * stream to another device without recreating it.
+ *
+ * ## Module Name
+ *
+ * `libpipewire-module-pal`
+ *
+ * ## Module Options of the card
+ *
+ * An instance that has `card.routes` creates the card.  It has to be loaded
+ * before the nodes, because they look the card up by name.
+ *
+ * - `card.name`: the name of the card, `device.name` of the device.
+ * - `card.description`: the description of the card.
+ * - `card.routes`: an array of routes, see below.
+ * - `card.route-sync`: a route that is selected for one node is applied to
+ *   all nodes of the same direction that it can serve. (Default `true`)
+ * - `card.sound-card`: the name of the ALSA sound card.  With the targets
+ *   file installed (`pw-pal-targets.conf`) the routes that the target of
+ *   that card does not support are not published.  By default the name is
+ *   read from ALSA, the way PAL does.
+ *
+ * A route has these keys:
+ *
+ * - `name`, `description`: name and description of the route.
+ * - `type`: the port type, such as `speaker`, `headphones`, `hdmi`, `mic`.
+ * - `direction`: `output` for a sink, `input` for a source.
+ * - `priority`: the route with the highest priority is selected among the
+ *   available ones.
+ * - `devices`: the logical devices (`card.profile.device` of the nodes) that
+ *   can use the route.
+ * - `pal.device`: the PAL device or list of PAL devices of the route, such as
+ *   `OUT_SPEAKER` or `IN_WIRED_HEADSET`.
+ * - `jack`: the name of the evdev input device that reports whether the
+ *   endpoint is plugged in.  Without it the route is always available.
+ * - `jack.switch`: `headphone`, `lineout` or `microphone`, the switch of the
+ *   jack that counts.
+ * - `pal.connection`: tell PAL when the endpoint comes and goes, which
+ *   DisplayPort and HDMI need.
+ *
+ * ## Module Options of a node
+ *
+ * - `card.name`: the card to bind to.  Without it the node stands alone: it
+ *   uses the PAL device that its `node.name` stands for (the speaker or the
+ *   built-in microphone by default) and `jack-name`.
+ * - `card.profile.device`: the logical device of the card that the node
+ *   stands for, needed when `card.name` is given.
+ * - `jack-name`: the input device that reports a headset or display jack
+ *   for a node that is not bound to a card.
+ * - `stream.props`: extra properties of the stream, among them
+ *   `compress.offload`, `codec.type`, `codec.sample_rate`,
+ *   `codec.bit_rate` and `codec.channels` for a compressed offload sink.
+ * - `pal.pause`: a corked playback stream is paused in PAL instead of being
+ *   closed.  It has no effect on a source. (Default `true`)
+ * - `sva.sound.model.path`, `sva.confidence.level`, `sva.lab.duration`,
+ *   `sva.lab.enabled`, `sva.mode`, `sva.sample.rate`, `sva.channels` and
+ *   `sva.bit.width`: the settings of a Voice UI node, a node whose
+ *   `media.role` is `VoiceUI`.
+ *
+ * The `media.role` of a node chooses the PAL stream type.  A sink with the
+ * role `music` uses a deep buffer, any other sink a low latency stream.  A
+ * source with the role `raw` is a raw stream, any other source a deep
+ * buffer stream.  `VoiceUI` selects a sound trigger stream.  A sink with
+ * `compress.offload` set plays compressed audio.
+ *
+ * ## General options
+ *
+ * Options with well-known behavior.
+ *
+ * - \ref PW_KEY_REMOTE_NAME
+ * - \ref PW_KEY_AUDIO_FORMAT
+ * - \ref PW_KEY_AUDIO_RATE
+ * - \ref PW_KEY_AUDIO_CHANNELS
+ * - \ref SPA_KEY_AUDIO_POSITION
+ * - \ref PW_KEY_NODE_LATENCY
+ * - \ref PW_KEY_NODE_NAME
+ * - \ref PW_KEY_NODE_DESCRIPTION
+ * - \ref PW_KEY_NODE_GROUP
+ * - \ref PW_KEY_NODE_VIRTUAL
+ * - \ref PW_KEY_MEDIA_CLASS
+ * - \ref PW_KEY_MEDIA_ROLE
+ *
+ * When the configuration fixes none of the rate, channel count and sample
+ * format, the PAL stream opens with the format that PipeWire negotiates.
+ *
+ * ## Example configuration of a card with a sink and a source
+ *
+ *\code{.unparsed}
+ * # ~/.config/pipewire/pipewire.conf.d/my-pal.conf
+ *
+ * context.modules = [
+ * {   name = libpipewire-module-pal
+ *     flags = [ ifexists nofail ]
+ *     args = {
+ *         card.name = "pal_card"
+ *         card.description = "AudioReach PAL"
+ *         card.routes = [
+ *             {   name = "speaker"
+ *                 description = "Speaker"
+ *                 type = speaker
+ *                 direction = output
+ *                 priority = 200
+ *                 devices = [ 0 ]
+ *                 pal.device = OUT_SPEAKER
+ *             }
+ *             {   name = "builtin-mic"
+ *                 description = "Built-in Microphone"
+ *                 type = mic
+ *                 direction = input
+ *                 priority = 200
+ *                 devices = [ 1 ]
+ *                 pal.device = IN_SPEAKER_MIC
+ *             }
+ *         ]
+ *     }
+ * }
+ * {   name = libpipewire-module-pal
+ *     flags = [ ifexists nofail ]
+ *     args = {
+ *         node.name = "pal_sink_ll"
+ *         node.description = "PAL sink (low latency)"
+ *         card.name = "pal_card"
+ *         card.profile.device = 0
+ *         media.class = "Audio/Sink"
+ *         media.role = "notification"
+ *         stream.props = {
+ *             audio.position = [ FL FR ]
+ *         }
+ *     }
+ * }
+ * {   name = libpipewire-module-pal
+ *     flags = [ ifexists nofail ]
+ *     args = {
+ *         node.name = "pal_source_db"
+ *         node.description = "PAL source (deep buffer)"
+ *         card.name = "pal_card"
+ *         card.profile.device = 1
+ *         media.class = "Audio/Source"
+ *         stream.props = {
+ *             audio.position = [ FL FR ]
+ *         }
+ *     }
+ * }
+ * ]
+ *\endcode
+ */
+
 
 #define LOG_TAG "pw-pal-plugin"
 
