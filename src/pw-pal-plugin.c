@@ -3627,6 +3627,12 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
     offload = pw_properties_get(udata->stream_props, "compress.offload");
     udata->is_offload = offload && strcmp(offload, "true") == 0;
 
+    if (udata->is_sva && !PW_PAL_HAVE_VOICE_UI) {
+        res = -ENOTSUP;
+        pw_log_error("Voice UI nodes need a module built with --enable-voice-ui");
+        goto error;
+    }
+
     card_name = pw_properties_get(props, "card.name");
     if (card_name != NULL && udata->is_sva) {
         res = -EINVAL;
