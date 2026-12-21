@@ -3039,7 +3039,7 @@ static const struct spa_pod *pw_pal_build_pcm_enum_format(struct spa_pod_builder
                 def->channels, def->position);
     } else {
         spa_pod_builder_push_choice(b, &f[1], SPA_CHOICE_Range, 0);
-        spa_pod_builder_int(b, SPA_CLAMP(def->channels, 1, PW_PAL_MAX_PCM_CHANNELS));
+        spa_pod_builder_int(b, SPA_CLAMP(def->channels, 1u, (uint32_t)PW_PAL_MAX_PCM_CHANNELS));
         spa_pod_builder_int(b, 1);
         spa_pod_builder_int(b, PW_PAL_MAX_PCM_CHANNELS);
         spa_pod_builder_pop(b, &f[1]);
@@ -3057,7 +3057,7 @@ static const struct spa_pod *pw_pal_build_pcm_default_format(struct spa_pod_buil
     if (!pw_pal_lookup_pcm_format(def.format, NULL, NULL))
         def.format = SPA_AUDIO_FORMAT_S16_LE;
     if (def.channels < 1 || def.channels > PW_PAL_MAX_PCM_CHANNELS) {
-        def.channels = SPA_CLAMP(def.channels, 1, PW_PAL_MAX_PCM_CHANNELS);
+        def.channels = SPA_CLAMP(def.channels, 1u, (uint32_t)PW_PAL_MAX_PCM_CHANNELS);
         SPA_FLAG_SET(def.flags, SPA_AUDIO_FLAG_UNPOSITIONED);
     }
     return spa_format_audio_raw_build(b, id, &def);
@@ -4431,6 +4431,8 @@ static int handle_device_connection(struct pw_userdata *udata, bool state)
         }
         return 0;
     }
+
+    return 0;
 }
 
 
@@ -4462,8 +4464,6 @@ static void on_jack_event(void *userdata, int fd, uint32_t mask)
     struct pw_userdata *udata = userdata;
     char name[256] = {0,};
     struct input_event ev;
-    bool connected;
-    int rc;
 
     ioctl(fd, EVIOCGNAME(sizeof(name)), name);
     if (!strstr(name, udata->jack_name))
