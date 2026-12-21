@@ -5,7 +5,8 @@ EXTRA_DIST = $(pkgconfig_DATA)
 AM_CFLAGS = -Wno-unused-parameter -Wno-unused-result
 
 lib_LTLIBRARIES      = libpipewire-module-pal.la
-libpipewire_module_pal_la_SOURCES   = src/pw-pal-plugin.c src/pw-pal-card.c src/pw-pal-card.h \
+libpipewire_module_pal_la_SOURCES   = src/pw-pal-plugin.c src/pw-pal-plugin.h \
+				      src/pw-pal-card.c src/pw-pal-card.h \
 				      src/pw-pal-target.c src/pw-pal-target.h
 libpipewire_module_pal_la_CFLAGS = $(AM_CFLAGS) $(PALHEADERS_CFLAGS) $(VUIINTFHEADER_CFLAGS) $(SPF_CFLAGS) @PIPEWIRE_CFLAGS@ @AAC_OBJECT_TYPE_CFLAGS@
 libpipewire_module_pal_la_LDFLAGS   = -shared -avoid-version
